@@ -1,0 +1,22 @@
+{
+  "name": "connectup-social-platform",
+  "version": "1.0.0",
+  "description": "ConnectUp — Full-Stack Instagram Clone using React and Plain Node.js (No Express, No Database)",
+  "scripts": {
+    "start:backend": "cd backend && npm start",
+    "start:frontend": "cd frontend && npm run dev",
+    "build:frontend": "cd frontend && npm run build"
+  },
+  "keywords": [
+    "connectup",
+    "react",
+    "nodejs",
+    "instagram-clone",
+    "college-project"
+  ],
+  "author": "CSE Student",
+  "license": "ISC",
+  "dependencies": {
+    "jsonwebtoken": "^9.0.3"
+  }
+}
