@@ -8,19 +8,22 @@ const Comment = require("./models/Comment");
 const Notification = require("./models/Notification");
 const FollowRequest = require("./models/FollowRequest");
 const Story = require("./models/Story");
+const Conversation = require("./models/Conversation");
+const Message = require("./models/Message");
 const connectDB = require("./config/db");
 const jwt = require("jsonwebtoken");
 const User = require("./models/User");
+const { setupMongoWebSocket } = require("./sockets/mongoWsServer");
 
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const mongoose = require("mongoose");
 
-// In-memory data is now ONLY used for reels and messaging.
-// Users, posts, comments, saved posts, notifications, and follow requests
-// are MongoDB-backed, as are Stories.
-const { reels, conversations, messages } = require("./data");
+// In-memory data is now ONLY used for reels.
+// Users, posts, comments, saved posts, notifications, follow requests,
+// stories, conversations, and messages are MongoDB-backed.
+const { reels } = require("./data");
 const { registerFollowRequestRoutes } = require("./routes/followRequestRoutes");
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -442,15 +445,21 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    const unreadNotifications = await Notification.countDocuments({
-      recipientId: currentUser._id,
-      isRead: false,
-    });
+    const [unreadNotifications, unreadMessages] = await Promise.all([
+      Notification.countDocuments({
+        recipientId: currentUser._id,
+        isRead: false,
+      }),
+      Message.countDocuments({
+        receiverId: currentUser._id,
+        isRead: false,
+      }),
+    ]);
 
     return sendJson(res, 200, {
       success: true,
       user: await toSafeUser(currentUser, currentUser._id.toString()),
-      counts: { unreadNotifications, unreadMessages: 0 },
+      counts: { unreadNotifications, unreadMessages },
     });
   }
 
@@ -2352,7 +2361,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   // --------------------------------------------------------------------------
-  // MESSAGING (still in-memory)
+  // MESSAGING (MongoDB-backed + WebSocket real-time sync)
   // --------------------------------------------------------------------------
 
   if (method === "GET" && pathname === "/api/conversations") {
@@ -2361,47 +2370,80 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { error: "Authentication required" });
     }
 
-    const viewerId = currentUser._id.toString();
+    try {
+      const viewerId = currentUser._id.toString();
+      const convDocs = await Conversation.find({
+        participants: currentUser._id,
+      }).sort({ updatedAt: -1 });
 
-    const otherIds = conversations
-      .filter((c) => c.user1 === viewerId || c.user2 === viewerId)
-      .map((c) => (c.user1 === viewerId ? c.user2 : c.user1))
-      .map((id) => id?.toString())
-      .filter((id) => id && /^[a-fA-F0-9]{24}$/.test(id));
+      const otherIds = convDocs
+        .map((c) =>
+          c.participants.find((p) => p.toString() !== viewerId)?.toString(),
+        )
+        .filter(Boolean);
 
-    const otherDocs = otherIds.length
-      ? await User.find({ _id: { $in: otherIds } })
-      : [];
-    const otherMap = new Map(otherDocs.map((u) => [u._id.toString(), u]));
+      const [otherDocs, unreadAgg] = await Promise.all([
+        otherIds.length ? User.find({ _id: { $in: otherIds } }) : [],
+        Message.aggregate([
+          {
+            $match: {
+              receiverId: currentUser._id,
+              isRead: false,
+            },
+          },
+          {
+            $group: {
+              _id: "$conversationId",
+              count: { $sum: 1 },
+            },
+          },
+        ]),
+      ]);
 
-    const userConversations = await Promise.all(
-      conversations
-        .filter((c) => c.user1 === viewerId || c.user2 === viewerId)
-        .map(async (c) => {
-          const otherUserId = c.user1 === viewerId ? c.user2 : c.user1;
+      const otherMap = new Map(otherDocs.map((u) => [u._id.toString(), u]));
+      const unreadMap = new Map(
+        unreadAgg.map((item) => [item._id.toString(), item.count]),
+      );
 
-          const lastMsg =
-            messages.filter((m) => m.conversationId === c.id).slice(-1)[0] ||
-            null;
+      const userConversations = (
+        await Promise.all(
+          convDocs.map(async (c) => {
+            const otherUserId = c.participants
+              .find((p) => p.toString() !== viewerId)
+              ?.toString();
+            const otherDoc = otherUserId ? otherMap.get(otherUserId) : null;
+            if (!otherDoc) return null;
 
-          return {
-            id: c.id,
-            otherUser: await toSafeUser(otherMap.get(otherUserId)),
-            lastMessage: lastMsg,
-            unreadCount: 0,
-            updatedAt: c.updatedAt,
-          };
-        }),
-    );
+            const hasLastMessage =
+              c.lastMessage && c.lastMessage.createdAt && c.lastMessage.text;
 
-    userConversations.sort(
-      (a, b) => new Date(b.updatedAt) - new Date(a.updatedAt),
-    );
+            return {
+              id: c._id.toString(),
+              otherUser: await toSafeUser(otherDoc, viewerId),
+              lastMessage: hasLastMessage
+                ? {
+                    text: c.lastMessage.text,
+                    senderId: c.lastMessage.senderId
+                      ? c.lastMessage.senderId.toString()
+                      : null,
+                    createdAt: c.lastMessage.createdAt,
+                  }
+                : null,
+              unreadCount: unreadMap.get(c._id.toString()) || 0,
+              updatedAt: c.updatedAt,
+            };
+          }),
+        )
+      ).filter(Boolean);
 
-    return sendJson(res, 200, {
-      success: true,
-      conversations: userConversations,
-    });
+      return sendJson(res, 200, {
+        success: true,
+        conversations: userConversations,
+      });
+    } catch (error) {
+      console.error("Get conversations error:", error);
+      return sendJson(res, 500, { error: "Failed to load conversations" });
+    }
   }
 
   if (method === "POST" && pathname === "/api/conversations") {
@@ -2411,43 +2453,108 @@ const server = http.createServer(async (req, res) => {
     }
 
     const body = await parseBody(req);
-    const targetUserId = body.targetUserId;
+    const targetUserId = body.targetUserId ? String(body.targetUserId) : "";
     const viewerId = currentUser._id.toString();
 
-    let conv = conversations.find(
-      (c) =>
-        (c.user1 === viewerId && c.user2 === targetUserId) ||
-        (c.user1 === targetUserId && c.user2 === viewerId),
-    );
+    if (!targetUserId || !mongoose.Types.ObjectId.isValid(targetUserId)) {
+      return sendJson(res, 400, { error: "Valid targetUserId is required" });
+    }
 
-    if (!conv) {
-      conv = {
-        id: "conv-" + Date.now(),
-        user1: viewerId,
-        user2: targetUserId,
-        updatedAt: new Date().toISOString(),
-      };
-      conversations.unshift(conv);
+    if (targetUserId === viewerId) {
+      return sendJson(res, 400, { error: "Cannot message yourself" });
     }
 
     const otherDoc = await User.findById(targetUserId).catch(() => null);
+    if (!otherDoc) {
+      return sendJson(res, 404, { error: "User not found" });
+    }
 
-    return sendJson(res, 200, {
-      success: true,
-      conversation: {
-        id: conv.id,
-        otherUser: await toSafeUser(otherDoc, viewerId),
-      },
-    });
+    try {
+      const participantPair = [viewerId, targetUserId].sort().join("_");
+      let conv = await Conversation.findOne({ participantPair });
+
+      if (!conv) {
+        try {
+          conv = await Conversation.create({
+            participants: [currentUser._id, otherDoc._id],
+            participantPair,
+          });
+        } catch (err) {
+          if (err && err.code === 11000) {
+            conv = await Conversation.findOne({ participantPair });
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      return sendJson(res, 200, {
+        success: true,
+        conversation: {
+          id: conv._id.toString(),
+          otherUser: await toSafeUser(otherDoc, viewerId),
+        },
+      });
+    } catch (error) {
+      console.error("Create conversation error:", error);
+      return sendJson(res, 500, { error: "Failed to start conversation" });
+    }
   }
 
   if (
     method === "GET" &&
     pathname.match(/^\/api\/conversations\/([^/]+)\/messages$/)
   ) {
+    const currentUser = await getAuthUser(req);
+    if (!currentUser) {
+      return sendJson(res, 401, { error: "Authentication required" });
+    }
+
     const convId = pathname.split("/")[3];
-    const convMessages = messages.filter((m) => m.conversationId === convId);
-    return sendJson(res, 200, { success: true, messages: convMessages });
+    if (!mongoose.Types.ObjectId.isValid(convId)) {
+      return sendJson(res, 400, { error: "Invalid conversation ID" });
+    }
+
+    try {
+      const viewerId = currentUser._id.toString();
+      const conv = await Conversation.findById(convId);
+      if (
+        !conv ||
+        !conv.participants.some((p) => p.toString() === viewerId)
+      ) {
+        return sendJson(res, 403, {
+          error: "Conversation not found or unauthorized",
+        });
+      }
+
+      await Message.updateMany(
+        {
+          conversationId: conv._id,
+          receiverId: currentUser._id,
+          isRead: false,
+        },
+        { $set: { isRead: true } },
+      );
+
+      const convMessages = await Message.find({
+        conversationId: conv._id,
+      }).sort({ createdAt: 1 });
+
+      const formatted = convMessages.map((m) => ({
+        id: m._id.toString(),
+        conversationId: m.conversationId.toString(),
+        senderId: m.senderId.toString(),
+        receiverId: m.receiverId.toString(),
+        text: m.text,
+        isRead: m.isRead,
+        createdAt: m.createdAt,
+      }));
+
+      return sendJson(res, 200, { success: true, messages: formatted });
+    } catch (error) {
+      console.error("Get messages error:", error);
+      return sendJson(res, 500, { error: "Failed to load messages" });
+    }
   }
 
   if (
@@ -2460,32 +2567,115 @@ const server = http.createServer(async (req, res) => {
     }
 
     const convId = pathname.split("/")[3];
-    const body = await parseBody(req);
+    if (!mongoose.Types.ObjectId.isValid(convId)) {
+      return sendJson(res, 400, { error: "Invalid conversation ID" });
+    }
 
+    const body = await parseBody(req);
     if (!body.text || !body.text.trim()) {
       return sendJson(res, 400, { error: "Message text cannot be empty" });
     }
 
-    const newMsg = {
-      id: "m-" + Date.now(),
-      conversationId: convId,
-      senderId: currentUser._id.toString(),
-      text: body.text.trim(),
-      createdAt: new Date().toISOString(),
-    };
+    try {
+      const viewerId = currentUser._id.toString();
+      const conv = await Conversation.findById(convId);
+      if (
+        !conv ||
+        !conv.participants.some((p) => p.toString() === viewerId)
+      ) {
+        return sendJson(res, 403, {
+          error: "Conversation not found or unauthorized",
+        });
+      }
 
-    messages.push(newMsg);
-    const conv = conversations.find((c) => c.id === convId);
-    if (conv) conv.updatedAt = newMsg.createdAt;
+      const receiverObjId = conv.participants.find(
+        (p) => p.toString() !== viewerId,
+      );
+      if (!receiverObjId) {
+        return sendJson(res, 400, { error: "Invalid conversation participants" });
+      }
 
-    return sendJson(res, 201, { success: true, message: newMsg });
+      const newMsg = await Message.create({
+        conversationId: conv._id,
+        senderId: currentUser._id,
+        receiverId: receiverObjId,
+        text: body.text.trim(),
+        isRead: false,
+      });
+
+      conv.lastMessage = {
+        text: newMsg.text,
+        senderId: currentUser._id,
+        createdAt: newMsg.createdAt,
+      };
+      await conv.save();
+
+      const formattedMsg = {
+        id: newMsg._id.toString(),
+        conversationId: newMsg.conversationId.toString(),
+        senderId: newMsg.senderId.toString(),
+        receiverId: newMsg.receiverId.toString(),
+        text: newMsg.text,
+        isRead: newMsg.isRead,
+        createdAt: newMsg.createdAt,
+      };
+
+      if (wsNotifier) {
+        wsNotifier.sendToUser(receiverObjId.toString(), {
+          type: "message",
+          data: formattedMsg,
+        });
+        wsNotifier.sendToUser(viewerId, {
+          type: "message_sent",
+          data: formattedMsg,
+        });
+      }
+
+      return sendJson(res, 201, { success: true, message: formattedMsg });
+    } catch (error) {
+      console.error("Send message error:", error);
+      return sendJson(res, 500, { error: "Failed to send message" });
+    }
   }
 
   if (
     method === "PATCH" &&
     pathname.match(/^\/api\/conversations\/([^/]+)\/read$/)
   ) {
-    return sendJson(res, 200, { success: true });
+    const currentUser = await getAuthUser(req);
+    if (!currentUser) {
+      return sendJson(res, 401, { error: "Authentication required" });
+    }
+
+    const convId = pathname.split("/")[3];
+    if (!mongoose.Types.ObjectId.isValid(convId)) {
+      return sendJson(res, 400, { error: "Invalid conversation ID" });
+    }
+
+    try {
+      const viewerId = currentUser._id.toString();
+      const conv = await Conversation.findById(convId);
+      if (
+        !conv ||
+        !conv.participants.some((p) => p.toString() === viewerId)
+      ) {
+        return sendJson(res, 404, { error: "Conversation not found" });
+      }
+
+      await Message.updateMany(
+        {
+          conversationId: conv._id,
+          receiverId: currentUser._id,
+          isRead: false,
+        },
+        { $set: { isRead: true } },
+      );
+
+      return sendJson(res, 200, { success: true });
+    } catch (error) {
+      console.error("Mark conversation read error:", error);
+      return sendJson(res, 500, { error: "Failed to mark conversation as read" });
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -2546,6 +2736,8 @@ const server = http.createServer(async (req, res) => {
 // --------------------------------------------------------------------------
 // START THE HTTP SERVER — no more in-memory user hydration
 // --------------------------------------------------------------------------
+
+const wsNotifier = setupMongoWebSocket(server);
 
 const startServer = async () => {
   try {

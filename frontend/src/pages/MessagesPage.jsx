@@ -1,11 +1,15 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../services/api";
+import { useSocket } from "../context/SocketContext";
+import { useAuth } from "../context/AuthContext";
 import ConversationList from "../components/Direct/ConversationList";
 import ChatWindow from "../components/Direct/ChatWindow";
 
 export default function MessagesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const { onMessage } = useSocket();
+  const { setMessagesCount } = useAuth();
 
   const queryConvId = searchParams.get("conversationId");
 
@@ -20,6 +24,11 @@ export default function MessagesPage() {
 
       if (res.success && Array.isArray(res.conversations)) {
         setConversations(res.conversations);
+        const totalUnread = res.conversations.reduce(
+          (sum, conv) => sum + (conv.unreadCount || 0),
+          0,
+        );
+        setMessagesCount(totalUnread);
 
         setActiveId((currentId) => {
           // Keep the currently selected conversation if it still exists
@@ -56,6 +65,14 @@ export default function MessagesPage() {
   useEffect(() => {
     fetchConversations();
   }, [fetchConversations]);
+
+  // Refresh conversation list in real time when messages arrive or are sent
+  useEffect(() => {
+    const unsubscribe = onMessage(() => {
+      fetchConversations();
+    });
+    return unsubscribe;
+  }, [onMessage, fetchConversations]);
 
   // Keep active conversation synchronized with URL
   useEffect(() => {

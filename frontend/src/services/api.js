@@ -6,7 +6,7 @@
 const BASE_URL = "/api";
 
 function getToken() {
-  return localStorage.getItem("connectup_token") || "";
+  return sessionStorage.getItem("connectup_token") || "";
 }
 
 async function request(endpoint, options = {}) {

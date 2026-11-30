@@ -5,13 +5,14 @@ const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [token, setToken] = useState(() => localStorage.getItem('connectup_token') || null);
+  // A tab-scoped token lets different tabs sign in to different accounts.
+  const [token, setToken] = useState(() => sessionStorage.getItem('connectup_token') || null);
   const [loading, setLoading] = useState(true);
   const [unreadCounts, setUnreadCounts] = useState({ notifications: 0, messages: 0 });
 
   // Initial authentication verification against backend
   const refreshUser = useCallback(async () => {
-    const savedToken = localStorage.getItem('connectup_token');
+    const savedToken = sessionStorage.getItem('connectup_token');
     if (!savedToken) {
       setUser(null);
       setLoading(false);
@@ -46,7 +47,7 @@ export function AuthProvider({ children }) {
   const login = async (identifier, password) => {
     const res = await api.login({ identifier, password });
     if (res.success && res.token) {
-      localStorage.setItem('connectup_token', res.token);
+      sessionStorage.setItem('connectup_token', res.token);
       setToken(res.token);
       setUser(res.user);
       return res.user;
@@ -57,7 +58,7 @@ export function AuthProvider({ children }) {
   const signup = async (userData) => {
     const res = await api.signup(userData);
     if (res.success && res.token) {
-      localStorage.setItem('connectup_token', res.token);
+      sessionStorage.setItem('connectup_token', res.token);
       setToken(res.token);
       setUser(res.user);
       return res.user;
@@ -69,7 +70,7 @@ export function AuthProvider({ children }) {
     try {
       api.logout().catch(() => {});
     } catch (e) {}
-    localStorage.removeItem('connectup_token');
+    sessionStorage.removeItem('connectup_token');
     setToken(null);
     setUser(null);
     setUnreadCounts({ notifications: 0, messages: 0 });

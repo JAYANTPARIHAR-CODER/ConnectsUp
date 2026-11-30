@@ -16,6 +16,16 @@ export default function ChatWindow({ conversationId, otherUser }) {
   const [inputText, setInputText] = useState('');
   const messagesEndRef = useRef(null);
 
+  const mergeMessages = (incoming) => {
+    setMessages((current) => {
+      const byId = new Map(current.map((message) => [message.id, message]));
+      incoming.forEach((message) => byId.set(message.id, message));
+      return Array.from(byId.values()).sort(
+        (a, b) => new Date(a.createdAt) - new Date(b.createdAt),
+      );
+    });
+  };
+
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
@@ -31,9 +41,7 @@ export default function ChatWindow({ conversationId, otherUser }) {
       try {
         const res = await api.getMessages(conversationId);
         if (isMounted && res.success) {
-          setMessages(res.messages || []);
-          // Mark read
-          api.markConversationRead(conversationId).catch(() => {});
+          mergeMessages(res.messages || []);
         }
       } catch (err) {
         console.error('Failed to load messages:', err);
@@ -44,8 +52,12 @@ export default function ChatWindow({ conversationId, otherUser }) {
 
     fetchMessages();
 
+    // Keep the open conversation current if its WebSocket is unavailable.
+    const syncInterval = setInterval(fetchMessages, 2500);
+
     return () => {
       isMounted = false;
+      clearInterval(syncInterval);
     };
   }, [conversationId]);
 
@@ -53,13 +65,15 @@ export default function ChatWindow({ conversationId, otherUser }) {
   useEffect(() => {
     const unsubscribe = onMessage((incomingMessage) => {
       if (incomingMessage.conversationId === conversationId) {
-        setMessages((prev) => [...prev, incomingMessage]);
-        api.markConversationRead(conversationId).catch(() => {});
+        mergeMessages([incomingMessage]);
+        if (incomingMessage.senderId !== user?.id) {
+          api.markConversationRead(conversationId).catch(() => {});
+        }
       }
     });
 
     return unsubscribe;
-  }, [conversationId, onMessage]);
+  }, [conversationId, onMessage, user?.id]);
 
   useEffect(() => {
     scrollToBottom();
@@ -75,7 +89,7 @@ export default function ChatWindow({ conversationId, otherUser }) {
     try {
       const res = await api.sendMessage(conversationId, text);
       if (res.success && res.message) {
-        setMessages((prev) => [...prev, res.message]);
+        mergeMessages([res.message]);
       }
     } catch (err) {
       alert('Failed to send message: ' + err.message);

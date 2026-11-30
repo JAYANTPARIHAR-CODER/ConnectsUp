@@ -71,6 +71,11 @@ export function SocketProvider({ children }) {
             // Dispatch to message listeners
             messageListeners.current.forEach((cb) => cb(payload.data));
           }
+
+          if (payload.type === 'message_sent' && payload.data) {
+            // Sync own sent message across other open tabs/devices without incrementing unread
+            messageListeners.current.forEach((cb) => cb(payload.data));
+          }
         } catch (err) {
           console.error('[WebSocket] Message parse error:', err);
         }
