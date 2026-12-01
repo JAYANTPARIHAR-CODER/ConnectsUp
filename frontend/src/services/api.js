@@ -71,7 +71,7 @@ export const api = {
       body: JSON.stringify({ isPrivate }),
     }),
   search: (query) => request(`/users/search?q=${encodeURIComponent(query)}`),
-  getSuggestedUsers: (limit = 5) => request(`/users/suggested?limit=${limit}`),
+  getSuggestedUsers: (limit = 5, page = 1) => request(`/users/suggested?limit=${limit}&page=${page}`),
   getMyFollowing: (limit) =>
     request(`/users/me/following${limit ? `?limit=${limit}` : ""}`),
 

@@ -6,6 +6,7 @@ import Avatar from '../components/Common/Avatar';
 import PostGrid from '../components/Profile/PostGrid';
 import Loader from '../components/Common/Loader';
 import EmptyState from '../components/Common/EmptyState';
+import SuggestedUsers from '../components/Feed/SuggestedUsers';
 
 export default function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -127,6 +128,9 @@ export default function SearchPage() {
       </div>
 
       {/* Results Content */}
+      {activeTab === 'users' && <div style={{ marginBottom: '28px', padding: '16px', borderRadius: '14px', background: 'var(--bg-primary)', border: '1px solid var(--border-color)' }}>
+        <SuggestedUsers limit={12} />
+      </div>}
       {loading ? (
         <Loader text="Searching ConnectUp..." />
       ) : activeTab === 'users' ? (

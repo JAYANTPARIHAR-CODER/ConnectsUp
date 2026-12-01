@@ -19,6 +19,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const mongoose = require("mongoose");
+const { rankCandidates } = require("./utils/recommendations");
 
 // In-memory data is now ONLY used for reels.
 // Users, posts, comments, saved posts, notifications, follow requests,
@@ -1214,97 +1215,51 @@ const server = http.createServer(async (req, res) => {
     try {
       const requestedLimit = Number.parseInt(query.limit, 10);
       const limit = Number.isFinite(requestedLimit)
-        ? Math.min(Math.max(requestedLimit, 1), 20)
-        : 5;
+        ? Math.min(Math.max(requestedLimit, 1), 20) : 5;
+      const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
       const viewerId = currentUser._id.toString();
-      const followingIds = (currentUser.following || []).map((id) =>
-        id.toString(),
-      );
-      const followerIds = (currentUser.followers || []).map((id) =>
-        id.toString(),
-      );
-      const excludedIds = [currentUser._id, ...(currentUser.following || [])];
-
+      const followingIds = (currentUser.following || []).map((id) => id.toString());
+      const pendingIds = await FollowRequest.distinct("targetUserId", { followerId: currentUser._id });
+      const excluded = new Set([viewerId, ...followingIds, ...pendingIds.map(String)]);
+      const graphIds = new Set();
       const followedUsers = followingIds.length
-        ? await User.find({ _id: { $in: followingIds } }).select("following")
-        : [];
-      const friendsOfFriends = followedUsers.flatMap((u) =>
-        (u.following || []).map((id) => id.toString()),
-      );
-
-      const candidateQuery = {
-        _id: { $nin: excludedIds },
-        isActive: { $ne: false },
-        $or: [
-          { _id: { $in: friendsOfFriends } },
-          { followers: { $in: [...followingIds, ...followerIds] } },
-        ],
-      };
-      let candidates = followingIds.length || followerIds.length
-        ? await User.find(candidateQuery)
-            .select("username name avatar isPrivate followers following")
-            .limit(Math.max(limit * 5, 25))
-        : [];
-
-      if (candidates.length === 0) {
-        candidates = await User.find({
-          _id: { $nin: excludedIds },
-          isActive: { $ne: false },
-        })
-          .select("username name avatar isPrivate followers following")
-          .sort({ createdAt: -1 })
-          .limit(limit * 3);
-      }
-
-      const followingSet = new Set(followingIds);
-      const followerSet = new Set(followerIds);
-      const ranked = candidates
-        .map((candidate) => {
-          const candidateFollowing = (candidate.following || []).map((id) =>
-            id.toString(),
-          );
-          const candidateFollowers = (candidate.followers || []).map((id) =>
-            id.toString(),
-          );
-          const followedByConnections = candidateFollowers.filter((id) =>
-            followingSet.has(id),
-          ).length;
-          const sharedFollowers = candidateFollowers.filter((id) =>
-            followerSet.has(id),
-          ).length;
-          const followsConnections = candidateFollowing.filter((id) =>
-            followingSet.has(id),
-          ).length;
-          const isFollowedBy = candidateFollowing.includes(viewerId);
-
-          return {
-            candidate,
-            score:
-              friendsOfFriends.includes(candidate._id.toString()) * 100 +
-              followedByConnections * 20 +
-              followsConnections * 10 +
-              sharedFollowers * 5 +
-              Number(isFollowedBy),
-          };
-        })
-        .sort((a, b) => b.score - a.score)
-        .slice(0, limit);
-
-      const users = await Promise.all(
-        ranked.map(async ({ candidate }) => {
-          const safeUser = await toSafeUser(candidate, viewerId);
-          return {
-            ...safeUser,
-            isFollowing: false,
-            isFollowedBy: (candidate.following || []).some(
-              (id) => id.toString() === viewerId,
-            ),
-            isMutual: false,
-          };
-        }),
-      );
-
-      return sendJson(res, 200, { success: true, users });
+        ? await User.find({ _id: { $in: followingIds } }).select("following").lean() : [];
+      for (const followed of followedUsers) for (const id of followed.following || []) graphIds.add(String(id));
+      const signals = [];
+      if (graphIds.size) signals.push({ _id: { $in: [...graphIds] } });
+      const viewerConnections = [...new Set([...(currentUser.following || []), ...(currentUser.followers || [])])];
+      if (viewerConnections.length) signals.push({ followers: { $in: viewerConnections } }, { following: { $in: followingIds } });
+      signals.push({ following: currentUser._id });
+      if ((currentUser.interests || []).length) signals.push({ interests: { $in: currentUser.interests } });
+      const baseQuery = { _id: { $nin: [...excluded] }, isActive: { $ne: false } };
+      let candidates = await User.find(signals.length ? { ...baseQuery, $or: signals } : baseQuery)
+        .select("username name age gender bio avatar isPrivate followers following interests")
+        .limit(1000).lean();
+      // New users still receive a bounded, public profile-safe fallback list.
+      if (!candidates.length) candidates = await User.find(baseQuery)
+        .select("username name age gender bio avatar isPrivate followers following interests")
+        .sort({ createdAt: -1 }).limit(1000).lean();
+      const ranked = rankCandidates(currentUser, candidates, { pendingIds });
+      // Deterministic offset paging keeps refreshes stable while allowing load-more.
+      const pageItems = ranked.slice((page - 1) * limit, page * limit);
+      const pageIds = pageItems.map(({ candidate }) => candidate._id);
+      const postCounts = pageIds.length ? await Post.aggregate([
+        { $match: { userId: { $in: pageIds }, isArchived: { $ne: true } } },
+        { $group: { _id: "$userId", count: { $sum: 1 } } },
+      ]) : [];
+      const postCountByUser = new Map(postCounts.map((entry) => [String(entry._id), entry.count]));
+      const recommendations = pageItems.map(({ candidate, mutualFollowersCount, reason, score }) => ({
+        user: { id: String(candidate._id), username: candidate.username, name: candidate.name,
+          age: candidate.age ?? null, gender: candidate.gender || "unspecified", bio: candidate.bio || "",
+          avatar: candidate.avatar || "", isPrivate: Boolean(candidate.isPrivate),
+          followersCount: (candidate.followers || []).length, followingCount: (candidate.following || []).length,
+          postsCount: postCountByUser.get(String(candidate._id)) || 0,
+          isFollowing: false, isMutual: false,
+          followStatus: "none", isFollowedBy: (candidate.following || []).some((id) => String(id) === viewerId) },
+        mutualFollowersCount, reason, score,
+      }));
+      return sendJson(res, 200, { success: true, users: recommendations.map((item) => item.user), recommendations,
+        pagination: { page, limit, hasMore: page * limit < ranked.length } });
     } catch (error) {
       console.error("Suggested users error:", error);
       return sendJson(res, 500, {

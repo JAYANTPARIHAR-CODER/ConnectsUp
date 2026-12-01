@@ -36,6 +36,7 @@ const postSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    isDemoPost: { type: Boolean, default: false, index: true },
   },
   {
     timestamps: true,

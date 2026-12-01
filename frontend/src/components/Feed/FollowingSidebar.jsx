@@ -1,5 +1,5 @@
 import React, { useCallback, useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -8,10 +8,12 @@ import Button from '../Common/Button';
 import Loader from '../Common/Loader';
 import EmptyState from '../Common/EmptyState';
 import FollowersModal from '../Profile/FollowersModal';
+import SuggestedUsers from './SuggestedUsers';
 import { UsersRound } from 'lucide-react';
 
 export default function FollowingSidebar() {
   const { user } = useAuth();
+  const navigate = useNavigate();
   const { showToast } = useToast();
   const [following, setFollowing] = useState([]);
   const [total, setTotal] = useState(0);
@@ -186,6 +188,8 @@ export default function FollowingSidebar() {
           </div>
         )}
       </div>
+
+      <SuggestedUsers limit={5} compact onSeeAll={() => navigate('/search')} />
 
       {/* Footer Info */}
       <footer style={{ marginTop: '20px', fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.6 }}>

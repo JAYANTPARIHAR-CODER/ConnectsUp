@@ -67,6 +67,9 @@ const userSchema = new mongoose.Schema(
       default: false,
     },
 
+    interests: { type: [String], default: [] },
+    isDemoUser: { type: Boolean, default: false, index: true },
+
     followers: [
       {
         type: mongoose.Schema.Types.ObjectId,
